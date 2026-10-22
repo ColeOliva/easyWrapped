@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "easywrapper"
 version = "0.1.0"
-description = "Wrapped-style music listening analytics from CSV exports."
+description = "Local-only music listening analytics from personal CSV exports."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Cole Oliva" }]
 license = { text = "MIT" }
-keywords = ["music", "analytics", "wrapped", "csv", "report"]
+keywords = ["music", "analytics", "csv", "wrapped", "report", "personal-data"]
 dependencies = [
   "requests>=2.32.0",
 ]

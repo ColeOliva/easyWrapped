@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import requests
 
+import main
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
@@ -23,6 +25,19 @@ from easywrapper.report_generator import generate_report
 
 
 class ReportGenerationTests(unittest.TestCase):
+    def test_main_opens_browser_with_resolved_html_uri(self):
+        events = [
+            ListeningEvent("Laufey", "Bewitched Hand", "Dreamer", datetime(2025, 1, 1, 21, 0)),
+        ]
+
+        with patch.object(main, "load_listening_history", return_value=events), \
+             patch.object(main, "generate_html_report", return_value=Path("relative_report.html")), \
+             patch.object(main.webbrowser, "open") as mock_open, \
+             patch.object(sys, "argv", ["main.py", "data/test.csv", "--html", "--open-browser"]):
+            main.main()
+
+        mock_open.assert_called_once_with(Path("relative_report.html").resolve().as_uri())
+
     def test_build_wrapped_summary_includes_time_analysis(self):
         events = [
             ListeningEvent("Laufey", "Bewitched Hand", "Dreamer", datetime(2025, 1, 1, 21, 0)),
@@ -40,6 +55,21 @@ class ReportGenerationTests(unittest.TestCase):
         self.assertIn("listener_profile", summary)
         self.assertIn("mood_profile", summary)
         self.assertIn("analysis_categories", summary)
+
+    def test_listener_profile_stays_descriptive_not_personality_based(self):
+        events = [
+            ListeningEvent("Laufey", "Bewitched Hand", "Dreamer", datetime(2025, 1, 1, 21, 0)),
+            ListeningEvent("Laufey", "Bewitched Hand", "Like the Movies", datetime(2025, 1, 1, 21, 15)),
+            ListeningEvent("Faye Webster", "Underdressed at the Symphony", "Lifetime", datetime(2025, 1, 2, 10, 0)),
+            ListeningEvent("Faye Webster", "Underdressed at the Symphony", "But Not Kiss", datetime(2025, 1, 2, 9, 30)),
+        ]
+
+        summary = build_wrapped_summary(events)
+        profile = summary["listener_profile"]
+
+        self.assertIn("selected window", profile["summary"].lower())
+        self.assertNotIn("listener", profile["archetype"].lower())
+        self.assertNotIn("personality", profile["summary"].lower())
 
     def test_generate_report_creates_pdf(self):
         summary = {
@@ -216,6 +246,46 @@ class ReportGenerationTests(unittest.TestCase):
 
         self.assertEqual(len(result), 2)
         self.assertEqual(len(calls), 2)
+
+    def test_summary_reports_honest_audio_signal_metrics(self):
+        class FakeAudioClient:
+            def enrich_tracks(self, events):
+                return [
+                    {"artist": "Sienna", "track": "Track A", "energy": 1.0, "valence": 0.8, "tempo": 120.0},
+                    {"artist": "Over the Moon", "track": "Track B", "energy": 0.32, "valence": 0.2, "tempo": 87.0},
+                    {"artist": "Laufey", "track": "Track C", "energy": 0.55, "valence": 0.5, "tempo": 95.0},
+                    {"artist": "Faye", "track": "Track D", "energy": 0.7, "valence": 0.6, "tempo": 110.0},
+                ]
+
+        events = [
+            ListeningEvent("Sienna", "Album", "Track A", datetime(2025, 1, 1, 21, 0)),
+            ListeningEvent("Over the Moon", "Album", "Track B", datetime(2025, 1, 1, 21, 15)),
+            ListeningEvent("Laufey", "Album", "Track C", datetime(2025, 1, 2, 10, 0)),
+            ListeningEvent("Faye", "Album", "Track D", datetime(2025, 1, 2, 10, 15)),
+        ]
+
+        summary = build_wrapped_summary(events, audio_client=FakeAudioClient())
+
+        self.assertEqual(summary["audio_profile"]["energy"]["sample_size"], 4)
+        self.assertEqual(summary["audio_profile"]["energy"]["median"], 0.625)
+        self.assertEqual(summary["audio_profile"]["energy"]["coverage"], 1.0)
+        self.assertIn("note", summary["audio_profile"]["energy"])
+
+    def test_summary_avoids_duplicate_and_capped_categories(self):
+        events = [
+            ListeningEvent("A", "Album", "Alpha", datetime(2025, 1, 1, 22, 0)),
+            ListeningEvent("A", "Album", "Alpha", datetime(2025, 1, 1, 22, 30)),
+            ListeningEvent("A", "Album", "Alpha", datetime(2025, 1, 2, 22, 10)),
+            ListeningEvent("B", "Album", "Beta", datetime(2025, 1, 3, 10, 0)),
+            ListeningEvent("C", "Album", "Gamma", datetime(2025, 1, 4, 11, 0)),
+        ]
+
+        summary = build_wrapped_summary(events)
+        category_names = {item["name"] for item in summary["analysis_categories"]}
+
+        self.assertNotIn("Late-night drift", category_names)
+        self.assertNotIn("Mood intensity", category_names)
+        self.assertEqual(summary["analysis_categories"][0]["score"], 60)
 
     def test_audio_provider_adapter_supports_non_spotify_enrichment(self):
         class FakeClient:

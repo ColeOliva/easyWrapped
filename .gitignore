@@ -9,13 +9,11 @@ __pycache__/
 htmlcov/
 *.log
 
-# Generated reports
+# Generated reports and local exports are never source files.
 *_wrapped_report.html
 *_wrapped_report.pdf
 tmp_*.html
 wrapped.pdf
-
-# Local user data: keep sample history in version control, ignore personal exports.
 *.csv
 !data/sample_listening_history.csv
 !samples/*.csv

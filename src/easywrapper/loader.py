@@ -256,6 +256,62 @@ def _average(values: list[float]) -> float:
     return round(sum(values) / len(values), 3) if values else 0.0
 
 
+def _median(values: list[float]) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    midpoint = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[midpoint]
+    return (ordered[midpoint - 1] + ordered[midpoint]) / 2.0
+
+
+def _quartile(values: list[float], q: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    position = (len(ordered) - 1) * q
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return ordered[lower]
+    fraction = position - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+
+def _build_audio_profile(audio_features: list[dict]) -> dict:
+    metric_names = ["energy", "valence", "tempo"]
+    profile: dict[str, dict] = {}
+    valid_items = [item for item in audio_features if isinstance(item, dict)]
+
+    for name in metric_names:
+        values = [float(item.get(name, 0.0)) for item in valid_items if isinstance(item.get(name), (int, float))]
+        if not values:
+            profile[name] = {
+                "median": 0.0,
+                "iqr": [0.0, 0.0],
+                "sample_size": 0,
+                "coverage": 0.0,
+                "note": "No enriched audio values were available for this metric.",
+            }
+            continue
+
+        q1 = _quartile(values, 0.25)
+        q3 = _quartile(values, 0.75)
+        med = _median(values)
+        profile[name] = {
+            "median": round(med, 3) if name in {"energy", "valence"} else round(med, 1),
+            "iqr": [round(q1, 3) if name in {"energy", "valence"} else round(q1, 1), round(q3, 3) if name in {"energy", "valence"} else round(q3, 1)],
+            "sample_size": len(values),
+            "coverage": round(len(values) / max(len(valid_items), 1), 3),
+            "note": "Median and IQR are shown to keep the distribution visible instead of hiding spread behind a mean.",
+        }
+
+    return {"energy": profile["energy"], "valence": profile["valence"], "tempo": profile["tempo"]}
+
+
 def _energy_label(value: float) -> str:
     if value >= 0.7:
         return "High-energy"
@@ -352,47 +408,48 @@ def _build_analysis_categories(events: List[ListeningEvent], audio_features: lis
     artist_counter = Counter(event.artist for event in events)
     track_counter = Counter((event.artist, event.track) for event in events)
     unique_artists = len(artist_counter)
+    total_plays = len(events)
     unique_tracks = len({(event.artist, event.track) for event in events})
-    repeated_tracks = sum(1 for count in track_counter.values() if count > 1)
-    repeated_share = round((repeated_tracks / max(len(track_counter), 1)) * 100, 1)
+    replay_rate = max(0.0, 1.0 - (unique_tracks / max(total_plays, 1)))
+    top_artist_share = sum(count for _, count in artist_counter.most_common(5)) / max(total_plays, 1)
 
-    mood_profile = _build_mood_profile(events, audio_features)
-    top_daypart = Counter(
-        "Night" if event.listened_at.hour >= 21 or event.listened_at.hour < 5 else "Day"
-        for event in events
-    ).most_common(1)[0][0]
-    artist_density = min(100, max(5, round((unique_artists / max(len(events), 1)) * 100 * 3)))
-    night_score = min(100, max(10, int(mood_profile["night_share"])))
+    nighttime_plays = sum(1 for event in events if event.listened_at.hour >= 22 or event.listened_at.hour < 5)
+    nighttime_share = (nighttime_plays / max(total_plays, 1)) * 100
 
-    categories = [
+    peak_hour_counter = Counter(event.listened_at.hour for event in events)
+    peak_hour = max(peak_hour_counter.items(), key=lambda item: (item[1], -item[0])) if peak_hour_counter else (None, 0)
+    peak_hour_share = (peak_hour[1] / max(total_plays, 1)) * 100 if peak_hour[0] is not None else 0.0
+
+    entropy = -sum((count / total_plays) * math.log2(count / total_plays) for count in artist_counter.values() if count)
+    effective_artists = math.exp(entropy) if entropy > 0 else 1.0
+
+    return [
         {
-            "name": "Late-night drift",
-            "score": night_score,
-            "description": f"{mood_profile['night_share']}% of your listening happens after dark.",
+            "name": "Late-night share",
+            "score": round(nighttime_share, 1),
+            "description": f"{nighttime_share:.1f}% of plays fall in the fixed 22:00–05:00 local-time window.",
         },
         {
-            "name": "Replay habit",
-            "score": int(min(100, max(20, repeated_share * 2))),
-            "description": "A few tracks keep replaying because they really match your mood.",
+            "name": "Peak-hour share",
+            "score": round(peak_hour_share, 1),
+            "description": f"The strongest hour accounts for {peak_hour_share:.1f}% of this window.",
         },
         {
-            "name": "Artist range",
-            "score": artist_density,
-            "description": f"You span {unique_artists} artists and keep your taste moving without needing to chase the obvious picks.",
+            "name": "Replay rate",
+            "score": round(replay_rate * 100, 1),
+            "description": f"{replay_rate * 100:.1f}% of plays are repeats rather than unique tracks.",
         },
         {
-            "name": "Mood intensity",
-            "score": int(min(100, max(15, mood_profile["energy"] * 100))),
-            "description": f"Your signal feels {mood_profile['energy_label'].lower()} and emotionally tuned.",
+            "name": "Top-5 artist share",
+            "score": round(top_artist_share * 100, 1),
+            "description": f"The top five artists account for {top_artist_share * 100:.1f}% of total plays.",
         },
         {
-            "name": "Top window",
-            "score": int(min(100, max(15, (len([event for event in events if event.listened_at.hour >= 21 or event.listened_at.hour < 5]) / max(len(events), 1)) * 100))),
-            "description": f"Your strongest listening window leans {top_daypart.lower()} and gives your sound its shape.",
+            "name": "Artist diversity",
+            "score": round(effective_artists, 1),
+            "description": f"The Shannon entropy gives an effective artist count of {effective_artists:.1f} across {unique_artists} unique artists.",
         },
     ]
-
-    return categories
 
 
 def _build_listener_profile(events: List[ListeningEvent], mood_profile: dict, analysis_categories: list[dict]) -> dict:
@@ -403,66 +460,60 @@ def _build_listener_profile(events: List[ListeningEvent], mood_profile: dict, an
             "summary": "Once you have a few sessions, the profile will read your habits and mood more clearly.",
         }
 
-    late_night = mood_profile.get("night_share", 0)
-    energy = mood_profile.get("energy_label", "Balanced")
-    valence = mood_profile.get("valence_label", "Balanced")
-    artist_count = len({event.artist for event in events})
-    track_count = len(events)
+    late_night = float(mood_profile.get("night_share", 0.0))
     energy_value = float(mood_profile.get("energy", 0.5))
     valence_value = float(mood_profile.get("valence", 0.5))
+    peak_hour_share = next((item["score"] for item in analysis_categories if item["name"] == "Peak-hour share"), 0.0)
+    artist_count = len({event.artist for event in events})
 
-    valence_label = mood_profile.get("valence_label", "Balanced").lower()
-
-    if late_night >= 35 and energy == "High-energy":
-        archetype = "The night-drive curator"
-        headline = "You turn the late hours into your own private soundtrack."
+    if late_night >= 25:
+        archetype = "Late-night pattern"
+        headline = "The selected window skews toward late-night listening."
         summary = (
-            "Your listening pattern is strongly evening-weighted: about "
-            f"{late_night}% of your sessions happen after dark, with an energy read of {energy_value:.2f} and a {valence_label} tone. "
-            "That combination commonly points to music used for emotional processing, focus, or a bit of motion after the day settles."
+            f"In the selected window, {late_night:.1f}% of plays happen between 22:00 and 05:00 local time, and the peak hour reaches {peak_hour_share:.1f}% of total plays. "
+            "This pattern is consistent with a concentrated late-night routine rather than a uniform all-day spread."
         )
-    elif valence == "Warm, bright":
-        archetype = "The warm-hearted romantic"
-        headline = "Your taste feels cinematic, comforting, and a little nostalgic."
+    elif energy_value < 0.45:
+        archetype = "Low-energy pattern"
+        headline = "The selected window is quieter and more inward-facing."
         summary = (
-            f"You are leaning into warm, emotionally resonant music: valence sits around {valence_value:.2f}, and the collection spans {artist_count} artists across {track_count} listens. "
-            "This kind of profile is often associated with music that feels comforting, uplifting, and personally familiar."
+            f"Median energy is {energy_value:.2f} and median valence is {valence_value:.2f}; the selected window skews more contemplative than high-drive. "
+            f"Across {artist_count} artists, the pattern remains darker or more introspective than a high-output, bright-energy range."
         )
-    elif energy == "Low-key":
-        archetype = "The reflective wanderer"
-        headline = "Your listening is quieter, more atmospheric, and intentional."
+    elif valence_value > 0.65:
+        archetype = "Warm, bright pattern"
+        headline = "The selected window skews warm, bright, and more upbeat."
         summary = (
-            f"The signal is more reflective than high-arousal: energy sits around {energy_value:.2f}, valence is around {valence_value:.2f}, and roughly {late_night}% of plays happen late. "
-            "That pattern often matches introspective, textural listening used to slow the pace down."
+            f"Median valence is {valence_value:.2f} with energy at {energy_value:.2f}; the selected window reads as brighter and more uplifting than a deeply moody or low-drive range."
         )
     else:
-        archetype = "The steady rhythm explorer"
-        headline = "You like a balance of momentum and feeling."
+        archetype = "Stable pattern"
+        headline = "The selected window is consistent and intentional."
         summary = (
-            f"Your profile reads as balanced rather than extreme: energy {energy_value:.2f}, valence {valence_value:.2f}, and a late-night share of {late_night}%. "
-            "That mix suggests you are not chasing one mood alone; you are building a personal soundtrack that can move between reflection, motion, and comfort."
+            f"Median energy is {energy_value:.2f}, median valence is {valence_value:.2f}, and the selected window stays within a stable pattern. "
+            "This reads as deliberate listening rather than a single emotional extreme."
         )
 
     evidence = [
         {
             "label": "Late-night share",
-            "value": f"{late_night}%",
-            "detail": "Research on music listening often links a strong evening signal to emotional regulation, routine, and lower-stimulation listening habits.",
+            "value": f"{late_night:.1f}%",
+            "detail": "Defined as plays in the fixed 22:00–05:00 local-time window divided by total plays in the selected range.",
         },
         {
-            "label": "Energy",
+            "label": "Peak-hour share",
+            "value": f"{peak_hour_share:.1f}%",
+            "detail": "Peak-hour share is the top hour's share of the overall window, not a moving average or a personality label.",
+        },
+        {
+            "label": "Median energy",
             "value": f"{energy_value:.2f}",
-            "detail": "Values around this range usually signal balanced listening: not purely high-arousal, but also not sleep-like or fully ambient.",
+            "detail": "This is the median of the enriched audio sample, with sample size and coverage shown in the audio profile section.",
         },
         {
-            "label": "Valence",
+            "label": "Median valence",
             "value": f"{valence_value:.2f}",
-            "detail": "This score indicates whether the music skews more reflective, moody, or warm and bright. Your pattern sits on the reflective-to-balanced side.",
-        },
-        {
-            "label": "Artist breadth",
-            "value": f"{artist_count} artists",
-            "detail": "A broad artist footprint usually suggests exploratory taste rather than a narrow fixation on a single scene or mood.",
+            "detail": "The valence median reflects the central tendency of the enriched tracks, with spread shown via IQR.",
         },
     ]
 
@@ -585,33 +636,50 @@ def build_wrapped_summary(events: Iterable[ListeningEvent], spotify_client=None,
         summary["audio_features"] = provider.enrich_tracks(events)
 
     summary["reminiscence_bump"] = _build_reminiscence_bump(summary["audio_features"])
+    summary["audio_profile"] = _build_audio_profile(summary["audio_features"])
     summary["mood_profile"] = _build_mood_profile(events, summary["audio_features"])
     summary["analysis_categories"] = _build_analysis_categories(events, summary["audio_features"])
     summary["listener_profile"] = _build_listener_profile(events, summary["mood_profile"], summary["analysis_categories"])
+
+    total_plays = max(summary["total_tracks"], 1)
+    peak_hour_share = summary["time_analysis"].get("peak_hour_count", 0) / total_plays * 100
+    night_window = sum(1 for event in events if event.listened_at.hour >= 22 or event.listened_at.hour < 5)
+    night_share = (night_window / total_plays) * 100
+    unique_tracks = len({(event.artist, event.track) for event in events})
+    replay_rate = max(0.0, 1.0 - (unique_tracks / total_plays)) * 100
+    top_5_share = sum(item["plays"] for item in summary["top_artists"][:5]) / total_plays * 100
+    effective_artists = math.exp(-sum((count / total_plays) * math.log2(count / total_plays) for count in artist_counter.values() if count)) if artist_counter else 1.0
+
     summary["research_signals"] = [
         {
-            "name": "Listening diversity",
-            "value": summary["listening_diversity"],
-            "method": "Normalized Shannon entropy over the artist distribution in this window.",
-            "limit": "This is a descriptive measure, not a personality label.",
+            "name": "Peak-hour share",
+            "value": round(peak_hour_share, 1),
+            "method": "Top hour divided by total plays in the selected window.",
+            "scope": "Window-specific; not a personality label.",
         },
         {
-            "name": "Taste drift",
-            "value": summary["taste_drift"],
-            "method": "Average Jensen-Shannon divergence across monthly artist distributions.",
-            "limit": "Only stable when there are at least two months of data.",
+            "name": "Late-night share",
+            "value": round(night_share, 1),
+            "method": "Count of plays in the fixed 22:00–05:00 local-time window divided by total plays.",
+            "scope": "The baseline for a 5-hour window is 20.8% if listening is uniform across a day.",
         },
         {
-            "name": "Discovery rate",
-            "value": discovery_by_month[-1]["new_artists"] if discovery_by_month else 0,
-            "method": "New artists versus repeat artists by month.",
-            "limit": "Short windows can exaggerate novelty or comfort.",
+            "name": "Replay rate",
+            "value": round(replay_rate, 1),
+            "method": "1 - unique tracks / total plays.",
+            "scope": "This tells you how much of the selected window is repeat listening, not whether the habit is healthy.",
         },
         {
-            "name": "Familiarity curve",
-            "value": len(summary["familiarity_curve"]),
-            "method": "Tracks repeated more than once are counted to show how replay-heavy your library is.",
-            "limit": "This is not a direct measure of attachment or preference strength.",
+            "name": "Top-5 artist share",
+            "value": round(top_5_share, 1),
+            "method": "Share of total plays held by the five most-played artists.",
+            "scope": "This is a concentration measure and not a judgment of taste.",
+        },
+        {
+            "name": "Artist diversity",
+            "value": round(effective_artists, 1),
+            "method": "Effective number of artists from Shannon entropy.",
+            "scope": "This helps compare breadth while avoiding a raw count that scales with listening volume.",
         },
     ]
     return summary

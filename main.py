@@ -133,6 +133,7 @@ def main() -> None:
             } for event in events],
             output_path,
         )
+        report_path = report_path.resolve()
         print(f"Wrapped HTML report saved to: {report_path}")
         if args.open_browser:
             webbrowser.open(report_path.as_uri())
