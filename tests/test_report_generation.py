@@ -1,11 +1,11 @@
-import importlib
+import importlib.util
 import json
 import os
 import ssl
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,9 +19,17 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from easywrapper.html_report import generate_html_report
-from easywrapper.loader import build_wrapped_summary, load_listening_history
+from easywrapper.loader import (
+    NIGHT_BASELINE_PCT,
+    NIGHT_END_HOUR,
+    NIGHT_START_HOUR,
+    build_wrapped_summary,
+    load_listening_history,
+    load_listening_history_with_stats,
+)
 from easywrapper.models import ListeningEvent
-from easywrapper.report_generator import generate_report
+
+REPORTLAB_AVAILABLE = importlib.util.find_spec("reportlab") is not None
 
 
 class ReportGenerationTests(unittest.TestCase):
@@ -71,7 +79,9 @@ class ReportGenerationTests(unittest.TestCase):
         self.assertNotIn("listener", profile["archetype"].lower())
         self.assertNotIn("personality", profile["summary"].lower())
 
+    @unittest.skipUnless(REPORTLAB_AVAILABLE, "reportlab is not installed")
     def test_generate_report_creates_pdf(self):
+        from easywrapper.report_generator import generate_report
         summary = {
             "total_tracks": 12,
             "unique_artists": 4,
@@ -137,29 +147,30 @@ class ReportGenerationTests(unittest.TestCase):
             output_path.unlink()
 
     def test_spotify_client_loads_local_dotenv_credentials(self):
-        existing_client_id = os.environ.pop("SPOTIFY_CLIENT_ID", None)
-        existing_client_secret = os.environ.pop("SPOTIFY_CLIENT_SECRET", None)
+        from easywrapper.spotify_client import SpotifyAudioClient
 
-        try:
-            module = __import__("easywrapper.spotify_client", fromlist=["SpotifyAudioClient"])
-            module = importlib.reload(module)
-            client = module.SpotifyAudioClient()
-
-            expected_env = {}
-            for raw_line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = [part.strip() for part in line.split("=", 1)]
-                expected_env[key] = value.strip().strip("\"'")
-
-            self.assertEqual(client.client_id, expected_env["SPOTIFY_CLIENT_ID"])
-            self.assertEqual(client.client_secret, expected_env["SPOTIFY_CLIENT_SECRET"])
-        finally:
-            if existing_client_id is not None:
-                os.environ["SPOTIFY_CLIENT_ID"] = existing_client_id
-            if existing_client_secret is not None:
-                os.environ["SPOTIFY_CLIENT_SECRET"] = existing_client_secret
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_path = Path(tmpdir) / ".env"
+            env_path.write_text(
+                'SPOTIFY_CLIENT_ID="test-id-123"\n'
+                "SPOTIFY_CLIENT_SECRET='test-secret-456'\n",
+                encoding="utf-8",
+            )
+            old_id = os.environ.pop("SPOTIFY_CLIENT_ID", None)
+            old_secret = os.environ.pop("SPOTIFY_CLIENT_SECRET", None)
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmpdir)
+                with patch("easywrapper.audio_enrichment.Path.resolve", return_value=Path(tmpdir) / "a" / "b" / "c.py"):
+                    client = SpotifyAudioClient()
+                self.assertEqual(client.client_id, "test-id-123")
+                self.assertEqual(client.client_secret, "test-secret-456")
+            finally:
+                os.chdir(old_cwd)
+                if old_id is not None:
+                    os.environ["SPOTIFY_CLIENT_ID"] = old_id
+                if old_secret is not None:
+                    os.environ["SPOTIFY_CLIENT_SECRET"] = old_secret
 
     def test_spotify_client_enrich_tracks_handles_network_failures(self):
         from easywrapper.spotify_client import SpotifyAudioClient
@@ -199,7 +210,7 @@ class ReportGenerationTests(unittest.TestCase):
 
         self.assertEqual(client.enrich_tracks(events), [])
 
-    def test_spotify_client_enrich_tracks_handles_keyboard_interrupts(self):
+    def test_spotify_client_does_not_swallow_keyboard_interrupts(self):
         from easywrapper.spotify_client import SpotifyAudioClient
 
         client = SpotifyAudioClient("client-id", "client-secret")
@@ -209,7 +220,8 @@ class ReportGenerationTests(unittest.TestCase):
             ListeningEvent("Laufey", "Bewitched Hand", "Dreamer", datetime(2025, 1, 1, 21, 0)),
         ]
 
-        self.assertEqual(client.enrich_tracks(events), [])
+        with self.assertRaises(KeyboardInterrupt):
+            client.enrich_tracks(events)
 
     def test_spotify_client_enrich_tracks_respects_max_track_limit(self):
         from easywrapper.spotify_client import SpotifyAudioClient
@@ -233,6 +245,7 @@ class ReportGenerationTests(unittest.TestCase):
             }
 
         client.search_track = fake_search
+        client.get_audio_features_batch = lambda track_ids: {}
         client.get_audio_features = fake_get
 
         events = [
@@ -482,6 +495,7 @@ class ReportGenerationTests(unittest.TestCase):
             }
 
         client.search_track = fake_search
+        client.get_audio_features_batch = lambda track_ids: {}
         client.get_audio_features = fake_get
 
         events = [
@@ -582,8 +596,239 @@ class ReportGenerationTests(unittest.TestCase):
         )
 
         self.assertEqual(result["tempo"], 110.0)
-        self.assertEqual(result["speechiness"], 0.0)
-        self.assertEqual(result["instrumentalness"], 0.0)
+        self.assertIsNone(result["speechiness"])
+        self.assertIsNone(result["instrumentalness"])
+
+    def test_effective_artists_uses_matching_log_and_exp_base(self):
+        # 2 equally played artists: H_2 = 1.0, H_e = ln(2), Hill D_1 MUST equal 2.0 (NOT e^1 = 2.718).
+        events = [
+            ListeningEvent("Artist A", "Alb", "T1", datetime(2025, 1, 1, 12, 0)),
+            ListeningEvent("Artist A", "Alb", "T2", datetime(2025, 1, 1, 13, 0)),
+            ListeningEvent("Artist B", "Alb", "T3", datetime(2025, 1, 1, 14, 0)),
+            ListeningEvent("Artist B", "Alb", "T4", datetime(2025, 1, 1, 15, 0)),
+        ]
+        summary = build_wrapped_summary(events)
+        self.assertAlmostEqual(summary["effective_artists"], 2.0, places=3)
+        self.assertLessEqual(summary["effective_artists"], summary["unique_artists"])
+        self.assertAlmostEqual(summary["listening_diversity"], 1.0, places=3)
+
+        # 4 equally played artists: D_1 must equal 4.0 (old buggy code produced e^2 = 7.4!).
+        events4 = [
+            ListeningEvent(f"Artist {i}", "Alb", f"T{i}", datetime(2025, 1, 1, 10 + i, 0))
+            for i in range(4)
+        ]
+        summary4 = build_wrapped_summary(events4)
+        self.assertAlmostEqual(summary4["effective_artists"], 4.0, places=3)
+
+    def test_late_night_window_and_baseline_are_consistent(self):
+        events = [
+            ListeningEvent("A", "Alb", "T1", datetime(2025, 1, 1, 21, 30)),  # NOT in 22:00-05:00
+            ListeningEvent("A", "Alb", "T2", datetime(2025, 1, 1, 22, 0)),   # IN
+            ListeningEvent("A", "Alb", "T3", datetime(2025, 1, 2, 4, 59)),   # IN
+            ListeningEvent("A", "Alb", "T4", datetime(2025, 1, 2, 5, 0)),    # NOT in
+        ]
+        summary = build_wrapped_summary(events)
+        self.assertEqual(NIGHT_START_HOUR, 22)
+        self.assertEqual(NIGHT_END_HOUR, 5)
+        self.assertEqual(NIGHT_BASELINE_PCT, 29.2)
+        self.assertEqual(summary["mood_profile"]["night_share"], 50.0)
+        self.assertEqual(summary["analysis_categories"][0]["score"], 50.0)
+        late_sig = next(s for s in summary["research_signals"] if "Late-night" in s["name"])
+        self.assertEqual(late_sig["value"], 50.0)
+        self.assertIn("29.2%", late_sig["baseline"])
+        self.assertNotIn("20.8%", late_sig["scope"])
+
+    def test_mood_profile_does_not_fabricate_audio_values_without_metadata(self):
+        events = [
+            ListeningEvent("A", "Alb", "T1", datetime(2025, 1, 1, 23, 0)),
+            ListeningEvent("A", "Alb", "T2", datetime(2025, 1, 2, 23, 30)),
+        ]
+        summary = build_wrapped_summary(events)
+        self.assertFalse(summary["mood_profile"]["available"])
+        self.assertIsNone(summary["mood_profile"]["energy"])
+        self.assertIsNone(summary["mood_profile"]["valence"])
+        self.assertIsNone(summary["mood_profile"]["tempo"])
+        self.assertIsNone(summary["mood_profile"]["acousticness"])
+        self.assertIsNone(summary["audio_profile"]["energy"]["median"])
+        self.assertNotIn("median energy is 0.", summary["listener_profile"]["summary"].lower())
+
+    def test_audio_profile_uses_play_weighted_median_and_coverage(self):
+        class FakeAudioClient:
+            def enrich_tracks(self, events):
+                return [
+                    {"artist": "A", "track": "Hot", "energy": 0.9, "valence": 0.8, "tempo": 120.0},
+                    {"artist": "B", "track": "Calm", "energy": 0.2, "valence": 0.3, "tempo": 80.0},
+                ]
+
+        events = [
+            ListeningEvent("A", "Alb", "Hot", datetime(2025, 1, 1, 10, 0)),
+            ListeningEvent("A", "Alb", "Hot", datetime(2025, 1, 1, 11, 0)),
+            ListeningEvent("A", "Alb", "Hot", datetime(2025, 1, 1, 12, 0)),
+            ListeningEvent("B", "Alb", "Calm", datetime(2025, 1, 1, 13, 0)),
+            ListeningEvent("C", "Alb", "Missing", datetime(2025, 1, 1, 14, 0)),
+        ]
+        summary = build_wrapped_summary(events, audio_client=FakeAudioClient())
+        energy = summary["audio_profile"]["energy"]
+        # 3 plays at 0.9, 1 play at 0.2 -> weighted median is 0.9 (not unweighted 0.55)
+        self.assertEqual(energy["median"], 0.9)
+        self.assertEqual(energy["matched_plays"], 4)
+        self.assertEqual(energy["total_plays"], 5)
+        self.assertEqual(energy["coverage"], 0.8)
+        self.assertEqual(energy["track_coverage"], 0.667)
+
+    def test_load_listening_history_maps_reordered_header_columns(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "reordered.csv"
+            csv_path.write_text(
+                "timestamp,track_name,artist_name,album_name\n"
+                "2025-01-01T21:00:00Z,Dreamer,Laufey,Bewitched\n"
+                "2025-01-01T21:00:00Z,Dreamer,Laufey,Bewitched\n"
+                "bad-ts,Lifetime,Faye Webster,Underdressed\n",
+                encoding="utf-8",
+            )
+            result = load_listening_history_with_stats(csv_path, timezone_name="UTC")
+
+        self.assertTrue(result.has_header)
+        self.assertEqual(len(result.events), 1)
+        self.assertEqual(result.events[0].artist, "Laufey")
+        self.assertEqual(result.events[0].track, "Dreamer")
+        self.assertEqual(result.duplicate_rows, 1)
+        self.assertEqual(result.skipped_rows, 1)
+
+    def test_load_listening_history_converts_aware_timestamps_and_rejects_bad_tz(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "tz.csv"
+            csv_path.write_text(
+                "artist,album,track,timestamp\n"
+                "Laufey,Bewitched,Dreamer,2025-01-01T23:00:00+02:00\n",
+                encoding="utf-8",
+            )
+            events = load_listening_history(csv_path, timezone_name="UTC")
+            self.assertEqual(events[0].listened_at.tzinfo, timezone.utc)
+            self.assertEqual(events[0].listened_at.hour, 21)
+
+            with self.assertRaises(ValueError):
+                load_listening_history(csv_path, timezone_name="Mars/Olympus_Mons")
+
+    def test_familiarity_curve_includes_single_play_tracks(self):
+        events = [
+            ListeningEvent("A", "Alb", "Repeated", datetime(2025, 1, 1, 10, 0)),
+            ListeningEvent("A", "Alb", "Repeated", datetime(2025, 1, 1, 11, 0)),
+            ListeningEvent("B", "Alb", "Once1", datetime(2025, 1, 1, 12, 0)),
+            ListeningEvent("C", "Alb", "Once2", datetime(2025, 1, 1, 13, 0)),
+        ]
+        summary = build_wrapped_summary(events)
+        curve = {item["play_count"]: item["track_count"] for item in summary["familiarity_curve"]}
+        self.assertEqual(curve, {1: 2, 2: 1})
+
+    def test_time_analysis_zero_fills_24_hours_and_orders_weekdays(self):
+        events = [
+            ListeningEvent("A", "Alb", "T1", datetime(2025, 1, 6, 9, 0)),   # Monday
+            ListeningEvent("A", "Alb", "T2", datetime(2025, 1, 12, 22, 0)), # Sunday
+        ]
+        summary = build_wrapped_summary(events)
+        hourly = summary["time_analysis"]["hourly_distribution"]
+        self.assertEqual(len(hourly), 24)
+        self.assertEqual(hourly[9]["count"], 1)
+        self.assertEqual(hourly[22]["count"], 1)
+        self.assertEqual(hourly[0]["count"], 0)
+        self.assertEqual(
+            list(summary["time_analysis"]["day_of_week"].keys()),
+            ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
+        )
+
+    def test_taste_drift_detail_flags_low_sample_and_gaps(self):
+        events = [
+            ListeningEvent("A", "Alb", "T1", datetime(2025, 1, 1, 10, 0)),
+            ListeningEvent("B", "Alb", "T2", datetime(2025, 3, 1, 10, 0)),
+        ]
+        summary = build_wrapped_summary(events)
+        self.assertEqual(len(summary["taste_drift_detail"]), 1)
+        detail = summary["taste_drift_detail"][0]
+        self.assertFalse(detail["contiguous"])
+        self.assertTrue(detail["low_sample"])
+        self.assertEqual(detail["jsd"], 1.0)
+
+    def test_local_json_audio_client_does_not_use_artist_only_fallback(self):
+        from easywrapper.audio_enrichment import LocalJsonAudioClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "laufey.json").write_text(json.dumps({"bpm": 100.0, "energy": 0.5}), encoding="utf-8")
+            client = LocalJsonAudioClient(data_dir=tmpdir)
+            events = [
+                ListeningEvent("Laufey", "Bewitched", "Dreamer", datetime(2025, 1, 1, 21, 0)),
+            ]
+            self.assertEqual(client.enrich_tracks(events), [])
+
+    def test_spotify_client_stops_on_batch_403_and_extracts_release_date(self):
+        from easywrapper.spotify_client import SpotifyAudioClient
+
+        client = SpotifyAudioClient("client-id", "client-secret")
+        client._token = "test-token"
+        client.search_track = lambda artist, track: {
+            "id": "tid1",
+            "album": {"release_date": "2023-09-08"},
+        }
+        calls = []
+
+        def fake_request(method, url, **kwargs):
+            calls.append(url)
+            class Resp:
+                status_code = 403
+                headers = {}
+                def raise_for_status(self):
+                    err = requests.HTTPError("403 Forbidden")
+                    err.response = self
+                    raise err
+            return Resp()
+
+        with patch("easywrapper.spotify_client.requests.request", side_effect=fake_request):
+            self.assertEqual(client.get_audio_features_batch(["tid1", "tid2"]), {})
+            self.assertEqual(len(calls), 1)
+
+    def test_html_report_embeds_config_and_avoids_legacy_bugs(self):
+        events = [
+            ListeningEvent("Laufey", "Bewitched", "Dreamer", datetime(2025, 1, 1, 22, 0)),
+            ListeningEvent("Faye Webster", "Underdressed", "Lifetime", datetime(2025, 2, 1, 10, 0)),
+        ]
+        summary = build_wrapped_summary(events)
+        event_dicts = [
+            {"artist": e.artist, "album": e.album, "track": e.track, "timestamp": e.listened_at.isoformat()}
+            for e in events
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = generate_html_report(summary, event_dicts, Path(tmpdir) / "report.html", tz="UTC")
+            html = out.read_text(encoding="utf-8")
+
+        self.assertIn('"nightStart":22', html)
+        self.assertIn('"nightBaseline":29.2', html)
+        self.assertNotIn("sig.limit", html)
+        self.assertNotIn("Spotify audio vibes", html)
+        self.assertIn("24-hour listening distribution", html)
+        self.assertIn("Day-of-week distribution", html)
+        self.assertIn("Artist discovery by month", html)
+        self.assertIn("Track replay distribution", html)
+        self.assertIn("Month-to-month taste drift", html)
+
+    def test_reminiscence_bump_uses_play_weighted_release_years(self):
+        class FakeAudioClient:
+            def enrich_tracks(self, events):
+                return [
+                    {"artist": "A", "track": "Old", "release_date": "1975-01-01", "energy": 0.5},
+                    {"artist": "B", "track": "New", "release_date": "2024-06-01", "energy": 0.6},
+                ]
+
+        events = [
+            ListeningEvent("A", "Alb", "Old", datetime(2025, 1, 1, 10, 0)),
+            ListeningEvent("A", "Alb", "Old", datetime(2025, 1, 1, 11, 0)),
+            ListeningEvent("A", "Alb", "Old", datetime(2025, 1, 1, 12, 0)),
+            ListeningEvent("B", "Alb", "New", datetime(2025, 1, 1, 13, 0)),
+        ]
+        summary = build_wrapped_summary(events, audio_client=FakeAudioClient())
+        bump = summary["reminiscence_bump"]
+        self.assertTrue(bump["available"])
+        self.assertEqual(bump["average_release_year"], 1987.2)
+        self.assertEqual(bump["by_decade"], [{"decade": "1970s", "plays": 3}, {"decade": "2020s", "plays": 1}])
 
 
 if __name__ == "__main__":

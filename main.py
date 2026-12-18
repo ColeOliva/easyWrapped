@@ -12,8 +12,7 @@ if str(SRC) not in sys.path:
 
 from easywrapper.audio_enrichment import create_audio_client
 from easywrapper.html_report import generate_html_report
-from easywrapper.loader import build_wrapped_summary, load_listening_history
-from easywrapper.report_generator import generate_report
+from easywrapper.loader import build_wrapped_summary, load_listening_history, load_listening_history_with_stats
 
 
 def parse_args() -> argparse.Namespace:
@@ -51,6 +50,11 @@ def parse_args() -> argparse.Namespace:
         choices=["spotify", "freqblog", "local"],
         default=os.getenv("AUDIO_PROVIDER", "local"),
         help="Audio-features provider to use for enrichment. Defaults to local/off unless --enrich is set.",
+    )
+    parser.add_argument(
+        "--audio-dir",
+        default=os.getenv("AUDIO_FEATURES_DIR"),
+        help="Optional directory of local audio-feature JSON files (used with --enrich --audio-provider local).",
     )
     parser.add_argument(
         "--freqblog-api-key",
@@ -100,13 +104,19 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    events = load_listening_history(args.csv_path, timezone_name=args.timezone)
+    load_stats = None
+    if load_listening_history is _ORIGINAL_LOAD_LISTENING_HISTORY:
+        load_stats = load_listening_history_with_stats(args.csv_path, timezone_name=args.timezone)
+        events = load_stats.events
+    else:
+        events = load_listening_history(args.csv_path, timezone_name=args.timezone)
     audio_client = None
 
     if args.enrich:
         try:
             audio_client = create_audio_client(
                 args.audio_provider,
+                data_dir=args.audio_dir,
                 api_key=args.freqblog_api_key,
                 client_id=args.client_id,
                 client_secret=args.client_secret,
@@ -121,7 +131,8 @@ def main() -> None:
 
     summary = build_wrapped_summary(events, audio_client=audio_client)
 
-    if args.html:
+    output_is_html = args.html or (args.output is not None and Path(args.output).suffix.lower() == ".html")
+    if output_is_html:
         output_path = Path(args.output) if args.output else Path(args.csv_path).with_name(f"{Path(args.csv_path).stem}_wrapped_report.html")
         report_path = generate_html_report(
             summary,
@@ -132,18 +143,26 @@ def main() -> None:
                 "timestamp": event.listened_at.isoformat(),
             } for event in events],
             output_path,
+            tz=args.timezone,
+            duplicates_removed=load_stats.duplicate_rows if load_stats else 0,
+            skipped_in_loader=load_stats.skipped_rows if load_stats else 0,
         )
         report_path = report_path.resolve()
         print(f"Wrapped HTML report saved to: {report_path}")
         if args.open_browser:
             webbrowser.open(report_path.as_uri())
     else:
+        from easywrapper.report_generator import generate_report
+
         output_path = Path(args.output) if args.output else Path(args.csv_path).with_name(f"{Path(args.csv_path).stem}_wrapped_report.pdf")
         report_path = generate_report(summary, output_path)
         print(f"Wrapped PDF report saved to: {report_path}")
 
     if args.json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+_ORIGINAL_LOAD_LISTENING_HISTORY = load_listening_history
 
 
 if __name__ == "__main__":

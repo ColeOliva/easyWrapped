@@ -13,6 +13,7 @@ license = { text = "MIT" }
 keywords = ["music", "analytics", "csv", "wrapped", "report", "personal-data"]
 dependencies = [
   "requests>=2.32.0",
+  "tzdata; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

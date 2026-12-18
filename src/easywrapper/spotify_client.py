@@ -4,33 +4,17 @@ import os
 import ssl
 import time
 from collections import Counter
-from pathlib import Path
 from typing import Iterable, List
 
 import requests
+
+from .audio_enrichment import _normalize_audio_features, load_project_env
+from .loader import _artist_key, _normalize_text
 
 SPOTIFY_REQUEST_TIMEOUT_SECONDS = 8
 DEFAULT_TOP_ARTISTS = 10
 DEFAULT_TRACKS_PER_ARTIST = 5
 DEFAULT_MAX_TRACKS_TO_ENRICH = DEFAULT_TOP_ARTISTS * DEFAULT_TRACKS_PER_ARTIST
-
-
-def _load_local_spotify_env() -> None:
-    project_root = Path(__file__).resolve().parents[2]
-    candidates = [project_root / ".env", Path.cwd() / ".env"]
-    for candidate in candidates:
-        if not candidate.exists():
-            continue
-        for raw_line in candidate.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = [part.strip() for part in line.split("=", 1)]
-            if key and key not in os.environ:
-                os.environ[key] = value.strip().strip("\"'")
-
-
-_load_local_spotify_env()
 
 
 class SpotifyAudioClient:
@@ -42,6 +26,7 @@ class SpotifyAudioClient:
         top_artists: int = DEFAULT_TOP_ARTISTS,
         tracks_per_artist: int = DEFAULT_TRACKS_PER_ARTIST,
     ):
+        load_project_env()
         self.client_id = client_id or os.getenv("SPOTIFY_CLIENT_ID")
         self.client_secret = client_secret or os.getenv("SPOTIFY_CLIENT_SECRET")
 
@@ -67,7 +52,7 @@ class SpotifyAudioClient:
                 timeout=SPOTIFY_REQUEST_TIMEOUT_SECONDS,
             )
             response.raise_for_status()
-        except (requests.RequestException, OSError, TimeoutError, ssl.SSLError, KeyboardInterrupt) as exc:
+        except (requests.RequestException, OSError, TimeoutError, ssl.SSLError) as exc:
             raise RuntimeError(f"Spotify authentication failed: {exc}") from exc
 
         token = response.json().get("access_token")
@@ -77,7 +62,7 @@ class SpotifyAudioClient:
         self._token = token
         return self._token
 
-    def _headers(self):
+    def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._get_token()}"}
 
     def _request_with_retry(self, method: str, url: str, **kwargs):
@@ -100,7 +85,7 @@ class SpotifyAudioClient:
                     last_exception = exc
                     continue
                 raise RuntimeError(f"Spotify API request failed for {url}: {exc}") from exc
-            except (requests.RequestException, OSError, TimeoutError, ssl.SSLError, KeyboardInterrupt) as exc:
+            except (requests.RequestException, OSError, TimeoutError, ssl.SSLError) as exc:
                 last_exception = exc
                 raise RuntimeError(f"Spotify API request failed for {url}: {exc}") from exc
 
@@ -119,7 +104,7 @@ class SpotifyAudioClient:
                 params={"q": query, "type": "track", "limit": 1},
                 timeout=SPOTIFY_REQUEST_TIMEOUT_SECONDS,
             )
-        except (requests.RequestException, OSError, TimeoutError, ssl.SSLError, KeyboardInterrupt, RuntimeError) as exc:
+        except (requests.RequestException, OSError, TimeoutError, ssl.SSLError, RuntimeError) as exc:
             raise RuntimeError(f"Spotify track search failed for '{artist} - {track}': {exc}") from exc
 
         items = response.json().get("tracks", {}).get("items", [])
@@ -136,7 +121,7 @@ class SpotifyAudioClient:
                 headers=headers,
                 timeout=SPOTIFY_REQUEST_TIMEOUT_SECONDS,
             )
-        except (requests.RequestException, OSError, TimeoutError, ssl.SSLError, KeyboardInterrupt, RuntimeError) as exc:
+        except (requests.RequestException, OSError, TimeoutError, ssl.SSLError, RuntimeError) as exc:
             raise RuntimeError(f"Spotify audio feature lookup failed for track {track_id}: {exc}") from exc
 
         return response.json()
@@ -158,7 +143,10 @@ class SpotifyAudioClient:
                     params={"ids": ",".join(batch)},
                     timeout=SPOTIFY_REQUEST_TIMEOUT_SECONDS,
                 )
-            except (requests.RequestException, OSError, TimeoutError, ssl.SSLError, KeyboardInterrupt, RuntimeError):
+            except (requests.RequestException, OSError, TimeoutError, ssl.SSLError, RuntimeError) as exc:
+                # Spotify restricted /audio-features for newer apps (HTTP 403/401); stop immediately.
+                if "403" in str(exc) or "401" in str(exc):
+                    return features_by_id
                 continue
 
             for features in response.json().get("audio_features", []) or []:
@@ -169,34 +157,36 @@ class SpotifyAudioClient:
 
     def enrich_tracks(self, events: Iterable) -> List[dict]:
         enriched: List[dict] = []
-        seen = set()
+        seen: set[tuple[str, str]] = set()
         events = list(events)
 
         if not events:
             return enriched
 
-        artist_counts = Counter(str(event.artist).lower() for event in events)
+        artist_counts = Counter(_artist_key(event.artist) for event in events if _artist_key(event.artist))
         top_artists = [artist for artist, _ in artist_counts.most_common(self.top_artists)]
 
-        artist_track_counts: dict[str, Counter] = {artist: Counter() for artist in top_artists}
+        artist_track_counts: dict[str, Counter[str]] = {artist: Counter() for artist in top_artists}
         for event in events:
-            artist_key = str(event.artist).lower()
-            if artist_key not in artist_track_counts:
+            a_key = _artist_key(event.artist)
+            if a_key not in artist_track_counts:
                 continue
-            artist_track_counts[artist_key][str(event.track).lower()] += 1
+            t_key = _normalize_text(event.track).casefold()
+            if t_key:
+                artist_track_counts[a_key][t_key] += 1
 
         prioritized_keys: list[tuple[str, str]] = []
         for artist in top_artists:
-            track_names = [track for track, _ in artist_track_counts.get(artist, Counter()).most_common(self.tracks_per_artist)]
+            track_names = [track for track, _ in artist_track_counts[artist].most_common(self.tracks_per_artist)]
             for track_name in track_names:
                 prioritized_keys.append((artist, track_name))
 
         prioritized_keys = prioritized_keys[: self.max_tracks]
         prioritized_set = set(prioritized_keys)
-        track_lookup: dict[str, tuple[str, str, str]] = {}
+        track_lookup: dict[str, tuple[str, str, str, str | None]] = {}
 
         for event in events:
-            key = (str(event.artist).lower(), str(event.track).lower())
+            key = (_artist_key(event.artist), _normalize_text(event.track).casefold())
             if key not in prioritized_set or key in seen:
                 continue
             seen.add(key)
@@ -205,39 +195,41 @@ class SpotifyAudioClient:
                 spotify_track = self.search_track(event.artist, event.track)
                 if spotify_track is None:
                     continue
-            except (Exception, KeyboardInterrupt):
+            except Exception:
                 continue
 
-            if not spotify_track.get("id"):
+            track_id = spotify_track.get("id")
+            if not track_id:
                 continue
-            track_lookup[spotify_track["id"]] = (event.artist, event.track, event.album)
+            release_date = None
+            album_obj = spotify_track.get("album")
+            if isinstance(album_obj, dict):
+                release_date = album_obj.get("release_date")
+            track_lookup[track_id] = (event.artist, event.track, event.album, release_date)
 
         features_by_id = self.get_audio_features_batch(track_lookup.keys())
         if not features_by_id and track_lookup:
-            for track_id, _ in track_lookup.items():
+            for track_id in track_lookup:
                 try:
                     features_by_id[track_id] = self.get_audio_features(track_id)
-                except (Exception, KeyboardInterrupt):
+                except Exception as exc:
+                    if "403" in str(exc) or "401" in str(exc):
+                        break
                     continue
 
-        for track_id, (artist, track, album) in track_lookup.items():
+        for track_id, (artist, track, album, release_date) in track_lookup.items():
             features = features_by_id.get(track_id)
-            if features is None:
+            if not isinstance(features, dict):
                 continue
 
             enriched.append(
-                {
-                    "artist": artist,
-                    "track": track,
-                    "album": album,
-                    "tempo": round(float(features.get("tempo", 0.0)), 2),
-                    "danceability": round(float(features.get("danceability", 0.0)), 3),
-                    "energy": round(float(features.get("energy", 0.0)), 3),
-                    "valence": round(float(features.get("valence", 0.0)), 3),
-                    "acousticness": round(float(features.get("acousticness", 0.0)), 3),
-                    "speechiness": round(float(features.get("speechiness", 0.0)), 3),
-                    "instrumentalness": round(float(features.get("instrumentalness", 0.0)), 3),
-                }
+                _normalize_audio_features(
+                    features,
+                    artist,
+                    track,
+                    album,
+                    fallback_release_date=release_date,
+                )
             )
 
         return enriched
