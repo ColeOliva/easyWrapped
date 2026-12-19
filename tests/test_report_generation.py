@@ -11,13 +11,12 @@ from unittest.mock import patch
 
 import requests
 
-import main
-
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from easywrapper import cli as main
 from easywrapper.html_report import generate_html_report
 from easywrapper.loader import (
     NIGHT_BASELINE_PCT,

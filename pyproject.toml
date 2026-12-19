@@ -21,7 +21,7 @@ pdf = ["reportlab>=4.2.0"]
 dev = ["pytest>=8.0.0"]
 
 [project.scripts]
-easywrapper = "main:main"
+easywrapper = "easywrapper.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
